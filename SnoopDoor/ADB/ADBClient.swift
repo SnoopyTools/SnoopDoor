@@ -9,16 +9,36 @@ import Network
 /// marked `// DEVICE:`. The happy path assumes ro.adb.secure=0 (no AUTH).
 actor ADBClient {
     enum ADBError: Error, LocalizedError {
-        case notConnected, handshakeFailed(String), streamRejected(String), timeout, protocolError(String)
+        case notConnected, handshakeFailed(String), streamRejected(String), timedOut(String), protocolError(String)
         var errorDescription: String? {
             switch self {
             case .notConnected: return "Not connected"
             case .handshakeFailed(let s): return "Handshake failed: \(s)"
             case .streamRejected(let s): return "Device rejected stream: \(s)"
-            case .timeout: return "Timed out"
+            case .timedOut(let s): return s
             case .protocolError(let s): return "Protocol error: \(s)"
             }
         }
+    }
+
+    /// Guards a continuation against being resumed more than once (NWConnection
+    /// state can change several times).
+    private final class ResumeOnce: @unchecked Sendable {
+        private var cont: CheckedContinuation<Void, Error>?
+        private let lock = NSLock()
+        init(_ c: CheckedContinuation<Void, Error>) { cont = c }
+        func resume(throwing e: Error? = nil) {
+            lock.lock(); defer { lock.unlock() }
+            guard let c = cont else { return }
+            cont = nil
+            if let e { c.resume(throwing: e) } else { c.resume() }
+        }
+    }
+    private final class ErrBox: @unchecked Sendable {
+        private var e: Error?; private let lock = NSLock()
+        func set(_ x: Error) { lock.lock(); e = x; lock.unlock() }
+        func reason() -> String { lock.lock(); defer { lock.unlock() }
+            return e?.localizedDescription ?? "no route or connection refused" }
     }
 
     private var conn: NWConnection?
@@ -27,22 +47,53 @@ actor ADBClient {
 
     // MARK: transport primitives
 
-    func connect(host: String, port: UInt16 = 5555) async throws {
-        let c = NWConnection(host: .init(host), port: .init(rawValue: port)!, using: .tcp)
+    /// Open the TCP connection with an 8s timeout. A refused/unreachable port
+    /// shows up as `.waiting`, so we treat "never became ready in 8s" as failure
+    /// and surface the OS reason instead of hanging on "Connecting…".
+    func openTCP(host: String, port: UInt16) async throws {
+        let c = NWConnection(host: .init(host), port: .init(rawValue: port) ?? 5555, using: .tcp)
         self.conn = c
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            c.stateUpdateHandler = { st in
-                switch st {
-                case .ready: cont.resume()
-                case .failed(let e): cont.resume(throwing: e)
-                case .cancelled: cont.resume(throwing: ADBError.notConnected)
-                default: break
+        let box = ErrBox()
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    let once = ResumeOnce(cont)
+                    c.stateUpdateHandler = { st in
+                        switch st {
+                        case .ready: once.resume()
+                        case .waiting(let e): box.set(e)             // keep waiting; timeout decides
+                        case .failed(let e): once.resume(throwing: e)
+                        case .cancelled: once.resume(throwing: ADBError.notConnected)
+                        default: break
+                        }
+                    }
+                    c.start(queue: .global(qos: .userInitiated))
                 }
             }
-            c.start(queue: .global(qos: .userInitiated))
+            group.addTask {
+                try await Task.sleep(nanoseconds: 8 * 1_000_000_000)
+                c.cancel()   // unstick the waiting continuation
+                throw ADBError.timedOut("Can't reach \(host):\(port) — \(box.reason()). Is adb-over-TCP enabled on the doorbell, the IP correct, and Local Network permission allowed for SnoopDoor?")
+            }
+            defer { group.cancelAll() }
+            try await group.next()
         }
-        c.stateUpdateHandler = nil      // prevent a later state change resuming twice
-        try await handshake()
+        conn?.stateUpdateHandler = nil
+    }
+
+    /// CNXN handshake with an 8s timeout (TCP open but adbd silent = wrong port/auth).
+    func performHandshake() async throws {
+        guard let c = conn else { throw ADBError.notConnected }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { try await self.handshakeInner() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: 8 * 1_000_000_000)
+                c.cancel()
+                throw ADBError.timedOut("TCP is open but no adb banner arrived — wrong service/port, or adbd wants an authorised key.")
+            }
+            defer { group.cancelAll() }
+            try await group.next()
+        }
     }
 
     func disconnect() {
@@ -92,7 +143,7 @@ actor ADBClient {
 
     // MARK: handshake / auth
 
-    private func handshake() async throws {
+    private func handshakeInner() async throws {
         try await send(.cnxn, ADBConst.version, ADBConst.maxData,
                        ADBConst.systemIdentity.data(using: .utf8)!)
         var authAttempts = 0

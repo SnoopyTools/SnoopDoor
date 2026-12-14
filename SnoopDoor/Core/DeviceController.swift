@@ -35,14 +35,20 @@ final class DeviceController: ObservableObject {
         busy = true; statusLine = "Connecting…"; defer { busy = false }
         do {
             UserDefaults.standard.set(host, forKey: "host")
-            try await adb.connect(host: host, port: UInt16(port) ?? 5555)
+            let p = UInt16(port) ?? 5555
+            logln("TCP connecting to \(host):\(p) …")
+            try await adb.openTCP(host: host, port: p)
+            logln("TCP open. adb handshake …")
+            statusLine = "Handshaking…"
+            try await adb.performHandshake()
             banner = await adb.banner
             connected = true
-            logln("Connected. Banner: \(banner)")
+            logln("Connected. Banner: \(banner.isEmpty ? "(empty)" : banner)")
             await refreshPartitions()
             statusLine = "Connected"
         } catch {
             connected = false
+            await adb.disconnect()
             statusLine = "Connect failed: \(error.localizedDescription)"
             logln(statusLine)
         }

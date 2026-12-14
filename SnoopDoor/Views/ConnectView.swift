@@ -35,6 +35,15 @@ struct ConnectView: View {
                 Section("Status") {
                     Text(dev.statusLine).font(.caption)
                 }
+                Section("Log") {
+                    if dev.log.isEmpty {
+                        Text("—").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        ForEach(Array(dev.log.suffix(12).enumerated()), id: \.offset) { _, line in
+                            Text(line).font(.caption2.monospaced()).textSelection(.enabled)
+                        }
+                    }
+                }
             }
             .navigationTitle("SnoopDoor")
         }
