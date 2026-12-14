@@ -1,0 +1,54 @@
+name: Build IPA
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write        # needed to publish the Release
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project SnoopDoor.xcodeproj \
+            -scheme SnoopDoor \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            clean build | xcpretty || true
+          test -d build/Build/Products/Release-iphoneos/SnoopDoor.app
+
+      - name: Package .ipa
+        run: |
+          cd build/Build/Products/Release-iphoneos
+          mkdir -p Payload
+          cp -R SnoopDoor.app Payload/
+          zip -qry SnoopDoor.ipa Payload
+          mv SnoopDoor.ipa "$GITHUB_WORKSPACE/SnoopDoor.ipa"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SnoopDoor-ipa
+          path: SnoopDoor.ipa
+
+      - name: Publish to Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: SnoopDoor.ipa

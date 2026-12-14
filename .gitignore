@@ -1,0 +1,6 @@
+SnoopDoor.xcodeproj/
+build/
+DerivedData/
+*.ipa
+.DS_Store
+*.xcuserstate
