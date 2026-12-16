@@ -3,7 +3,6 @@ name: Build IPA
 on:
   push:
     branches: ["main"]
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -48,8 +47,10 @@ jobs:
           name: SnoopDoor-ipa
           path: SnoopDoor.ipa
 
-      - name: Publish to Release
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: build-${{ github.run_number }}
+          name: SnoopDoor build ${{ github.run_number }}
           files: SnoopDoor.ipa
+          make_latest: true
